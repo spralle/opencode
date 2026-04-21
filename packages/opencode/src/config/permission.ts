@@ -1,6 +1,6 @@
 export * as ConfigPermission from "./permission"
-import { Schema } from "effect"
-import { zod, ZodPreprocess } from "@/util/effect-zod"
+import { Schema, SchemaGetter } from "effect"
+import { zod } from "@/util/effect-zod"
 import { withStatics } from "@/util/schema"
 
 export const Action = Schema.Literals(["ask", "allow", "deny"])
@@ -18,59 +18,35 @@ export const Rule = Schema.Union([Action, Object])
   .pipe(withStatics((s) => ({ zod: zod(s) })))
 export type Rule = Schema.Schema.Type<typeof Rule>
 
-// Captures the user's original property insertion order before Schema.Struct
-// canonicalises the object.  See the `ZodPreprocess` comment in
-// `util/effect-zod.ts` for the full rationale — in short: rule precedence is
-// encoded in JSON key order (`evaluate.ts` uses `findLast`, so later keys win)
-// and `Schema.StructWithRest` would otherwise drop that order.
-const permissionPreprocess = (val: unknown) => {
-  if (typeof val === "object" && val !== null && !Array.isArray(val)) {
-    return { __originalKeys: globalThis.Object.keys(val), ...val }
-  }
-  return val
-}
+// Input the user writes in config: either a single Action (shorthand for "*")
+// or a record of per-target rules. Using Schema.Record preserves insertion
+// order naturally on decode (unlike Schema.Struct which canonicalises keys),
+// so rule precedence — which relies on `findLast` in evaluate.ts — stays intact.
+const InputSchema = Schema.Union([Action, Schema.Record(Schema.String, Rule)])
 
-const ObjectShape = Schema.StructWithRest(
-  Schema.Struct({
-    __originalKeys: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
-    read: Schema.optional(Rule),
-    edit: Schema.optional(Rule),
-    glob: Schema.optional(Rule),
-    grep: Schema.optional(Rule),
-    list: Schema.optional(Rule),
-    bash: Schema.optional(Rule),
-    task: Schema.optional(Rule),
-    external_directory: Schema.optional(Rule),
-    todowrite: Schema.optional(Action),
-    question: Schema.optional(Action),
-    webfetch: Schema.optional(Action),
-    websearch: Schema.optional(Action),
-    codesearch: Schema.optional(Action),
-    lsp: Schema.optional(Rule),
-    doom_loop: Schema.optional(Action),
-    skill: Schema.optional(Rule),
+// Output form: every config path normalises to a rule map. Passing a bare
+// Action is sugar for `{ "*": action }`.
+const OutputSchema = Schema.Record(Schema.String, Rule)
+
+// Normalise either input form into the canonical rule map. The object branch
+// passes through untouched — `Schema.Record` already preserves insertion order
+// and produces a fresh object.
+const normalizeInput = (input: Schema.Schema.Type<typeof InputSchema>): Record<string, Rule> =>
+  typeof input === "string" ? { "*": input } : input
+
+export const Info = InputSchema.pipe(
+  Schema.decodeTo(OutputSchema, {
+    decode: SchemaGetter.transform(normalizeInput),
+    // Round-trip back to the object form. Not perfectly invertible (we lose
+    // whether the user originally typed an Action shorthand), but the object
+    // form is always a valid representation of the same rules.
+    encode: SchemaGetter.passthrough({ strict: false }),
   }),
-  [Schema.Record(Schema.String, Rule)],
 )
-
-const InnerSchema = Schema.Union([ObjectShape, Action]).annotate({
-  [ZodPreprocess]: permissionPreprocess,
-})
-
-// Post-parse: drop the __originalKeys metadata and rebuild the rule map in the
-// user's original insertion order.  A plain string input (the Action branch of
-// the union) becomes `{ "*": action }`.
-const transform = (x: unknown): Record<string, Rule> => {
-  if (typeof x === "string") return { "*": x as Action }
-  const obj = x as { __originalKeys?: string[] } & Record<string, unknown>
-  const { __originalKeys, ...rest } = obj
-  if (!__originalKeys) return rest as Record<string, Rule>
-  const result: Record<string, Rule> = {}
-  for (const key of __originalKeys) {
-    if (key in rest) result[key] = rest[key] as Rule
-  }
-  return result
-}
-
-export const Info = zod(InnerSchema).transform(transform).meta({ ref: "PermissionConfig" })
+  .annotate({ identifier: "PermissionConfig" })
+  .pipe(
+    // Walker already emits the decodeTo transform into the derived zod (see
+    // `encoded()` in effect-zod.ts), so just expose that directly.
+    withStatics((s) => ({ zod: zod(s) })),
+  )
 export type Info = Record<string, Rule>
